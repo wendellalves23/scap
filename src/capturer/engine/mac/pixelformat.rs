@@ -133,9 +133,16 @@ pub unsafe fn create_bgra_frame(
         )
     };
 
+    let row_bytes = width.saturating_mul(4);
     for i in 0..height {
-        let base = i * stride;
-        data.extend_from_slice(&bytes[base as usize..(base + 4 * width) as usize]);
+        let base = i.saturating_mul(stride);
+        let Some(end) = base.checked_add(row_bytes) else {
+            break;
+        };
+        let Some(row) = bytes.get(base..end) else {
+            break;
+        };
+        data.extend_from_slice(row);
     }
 
     Some(BGRAFrame {

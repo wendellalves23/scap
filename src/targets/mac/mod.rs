@@ -24,6 +24,9 @@ fn get_display_name(display_id: cg::DirectDisplayId) -> String {
             if display_id_number == display_id.0 {
                 let localized_name: id = msg_send![screen, localizedName];
                 let name: *const i8 = msg_send![localized_name, UTF8String];
+                if name.is_null() {
+                    break;
+                }
                 return std::ffi::CStr::from_ptr(name)
                     .to_string_lossy()
                     .into_owned();
