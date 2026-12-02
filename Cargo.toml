@@ -29,7 +29,7 @@ windows = { version = "0.58", features = [
 	"Win32_UI_WindowsAndMessaging",
 	"Win32_System_Performance",
 ] }
-cpal = "0.15.3"
+cpal = "0.18.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics-helmer-fork = "0.24.0"
@@ -44,6 +44,6 @@ cidre = { version = "0.10.1", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.8.0"
+pipewire = "0.10.1"
 dbus = "0.9.7"
 rand = "0.8.5"

@@ -52,6 +52,7 @@ pub fn get_all_targets() -> Vec<Target> {
     return linux::get_all_targets();
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn get_scale_factor(target: &Target) -> f64 {
     #[cfg(target_os = "macos")]
     return mac::get_scale_factor(target);
@@ -60,7 +61,10 @@ pub fn get_scale_factor(target: &Target) -> f64 {
     return win::get_scale_factor(target);
 
     #[cfg(target_os = "linux")]
-    return 1.0;
+    {
+        let _ = target;
+        1.0
+    }
 }
 
 pub fn get_main_display() -> Display {
@@ -74,6 +78,7 @@ pub fn get_main_display() -> Display {
     unreachable!();
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
     #[cfg(target_os = "macos")]
     return mac::get_target_dimensions(target);
@@ -82,5 +87,8 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
     return win::get_target_dimensions(target);
 
     #[cfg(target_os = "linux")]
-    unreachable!();
+    {
+        let _ = target;
+        unreachable!();
+    }
 }

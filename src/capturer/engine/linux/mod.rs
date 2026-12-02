@@ -5,13 +5,13 @@ use std::{
         mpsc::{self, sync_channel, SyncSender},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use pipewire as pw;
 use pw::{
-    context::Context,
-    main_loop::MainLoop,
+    context::ContextRc,
+    main_loop::MainLoopRc,
     properties::properties,
     spa::{
         self,
@@ -26,12 +26,12 @@ use pw::{
         },
         utils::{Direction, SpaTypes},
     },
-    stream::{StreamRef, StreamState},
+    stream::{Stream, StreamRc, StreamState},
 };
 
 use crate::{
     capturer::Options,
-    frame::{BGRxFrame, Frame, RGBFrame, RGBxFrame, XBGRFrame},
+    frame::{BGRxFrame, Frame, RGBFrame, RGBxFrame, VideoFrame, XBGRFrame},
 };
 
 use self::{error::LinCapError, portal::ScreenCastPortal};
@@ -46,10 +46,23 @@ static STREAM_STATE_CHANGED_TO_ERROR: AtomicBool = AtomicBool::new(false);
 struct ListenerUserData {
     pub tx: mpsc::Sender<Frame>,
     pub format: spa::param::video::VideoInfoRaw,
+    /// Wall-clock instant paired with the first presentation timestamp, so
+    /// monotonic PipeWire timestamps can be reported as `SystemTime`s.
+    pub pts_anchor: Option<(i64, SystemTime)>,
+}
+
+impl ListenerUserData {
+    fn display_time(&mut self, pts: i64) -> SystemTime {
+        let (base_pts, base_time) = *self
+            .pts_anchor
+            .get_or_insert_with(|| (pts, SystemTime::now()));
+        let elapsed = pts.saturating_sub(base_pts).max(0);
+        base_time + Duration::from_nanos(elapsed as u64)
+    }
 }
 
 fn param_changed_callback(
-    _stream: &StreamRef,
+    _stream: &Stream,
     user_data: &mut ListenerUserData,
     id: u32,
     param: Option<&Pod>,
@@ -77,17 +90,14 @@ fn param_changed_callback(
 }
 
 fn state_changed_callback(
-    _stream: &StreamRef,
+    _stream: &Stream,
     _user_data: &mut ListenerUserData,
     _old: StreamState,
     new: StreamState,
 ) {
-    match new {
-        StreamState::Error(e) => {
-            eprintln!("pipewire: State changed to error({e})");
-            STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        _ => {}
+    if let StreamState::Error(e) = new {
+        eprintln!("pipewire: State changed to error({e})");
+        STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -110,7 +120,7 @@ unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
     }
 }
 
-fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
+fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
     let buffer = unsafe { stream.dequeue_raw_buffer() };
     if !buffer.is_null() {
         'outside: {
@@ -119,6 +129,7 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
                 break 'outside;
             }
             let timestamp = unsafe { get_timestamp(buffer) };
+            let display_time = user_data.display_time(timestamp);
 
             let n_datas = unsafe { (*buffer).n_datas };
             if n_datas < 1 {
@@ -134,30 +145,30 @@ fn process_callback(stream: &StreamRef, user_data: &mut ListenerUserData) {
             };
 
             if let Err(e) = match user_data.format.format() {
-                VideoFormat::RGBx => user_data.tx.send(Frame::RGBx(RGBxFrame {
-                    display_time: timestamp as u64,
+                VideoFormat::RGBx => user_data.tx.send(Frame::Video(VideoFrame::RGBx(RGBxFrame {
+                    display_time,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
-                })),
-                VideoFormat::RGB => user_data.tx.send(Frame::RGB(RGBFrame {
-                    display_time: timestamp as u64,
+                }))),
+                VideoFormat::RGB => user_data.tx.send(Frame::Video(VideoFrame::RGB(RGBFrame {
+                    display_time,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
-                })),
-                VideoFormat::xBGR => user_data.tx.send(Frame::XBGR(XBGRFrame {
-                    display_time: timestamp as u64,
+                }))),
+                VideoFormat::xBGR => user_data.tx.send(Frame::Video(VideoFrame::XBGR(XBGRFrame {
+                    display_time,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
-                })),
-                VideoFormat::BGRx => user_data.tx.send(Frame::BGRx(BGRxFrame {
-                    display_time: timestamp as u64,
+                }))),
+                VideoFormat::BGRx => user_data.tx.send(Frame::Video(VideoFrame::BGRx(BGRxFrame {
+                    display_time,
                     width: frame_size.width as i32,
                     height: frame_size.height as i32,
                     data: frame_data,
-                })),
+                }))),
                 _ => panic!("Unsupported frame format received"),
             } {
                 eprintln!("{e}");
@@ -179,17 +190,18 @@ fn pipewire_capturer(
 ) -> Result<(), LinCapError> {
     pw::init();
 
-    let mainloop = MainLoop::new(None)?;
-    let context = Context::new(&mainloop)?;
-    let core = context.connect(None)?;
+    let mainloop = MainLoopRc::new(None)?;
+    let context = ContextRc::new(&mainloop, None)?;
+    let core = context.connect_rc(None)?;
 
     let user_data = ListenerUserData {
         tx,
         format: Default::default(),
+        pts_anchor: None,
     };
 
-    let stream = pw::stream::Stream::new(
-        &core,
+    let stream = StreamRc::new(
+        core,
         "scap",
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",
@@ -302,7 +314,7 @@ fn pipewire_capturer(
         && /* If the stream state got changed to `Error`, we exit. TODO: tell user that we exited */
           !STREAM_STATE_CHANGED_TO_ERROR.load(std::sync::atomic::Ordering::Relaxed)
     {
-        pw_loop.iterate(Duration::from_millis(100));
+        pw_loop.iterate(pw::loop_::Timeout::Finite(Duration::from_millis(100)));
     }
 
     Ok(())
@@ -366,4 +378,29 @@ impl LinuxCapturer {
 
 pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> LinuxCapturer {
     LinuxCapturer::new(options, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_time_follows_presentation_timestamps() {
+        let (tx, _rx) = mpsc::channel();
+        let mut user_data = ListenerUserData {
+            tx,
+            format: Default::default(),
+            pts_anchor: None,
+        };
+
+        let first = user_data.display_time(1_000);
+        let after_two_seconds = user_data.display_time(1_000 + 2_000_000_000);
+
+        assert_eq!(
+            after_two_seconds.duration_since(first).unwrap(),
+            Duration::from_secs(2)
+        );
+        // A timestamp older than the anchor cannot move the clock backwards.
+        assert_eq!(user_data.display_time(0), first);
+    }
 }

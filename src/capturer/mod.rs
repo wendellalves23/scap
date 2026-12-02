@@ -5,7 +5,7 @@ use std::{error::Error, sync::mpsc};
 use engine::ChannelItem;
 
 use crate::{
-    frame::{Frame, FrameType, VideoFrame},
+    frame::{Frame, FrameType},
     has_permission, is_supported,
     targets::Target,
 };
@@ -26,6 +26,7 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn value(&self, aspect_ratio: f32) -> [u32; 2] {
         match *self {
             Resolution::_480p => [640, (640_f32 / aspect_ratio).floor() as u32],
@@ -145,11 +146,11 @@ impl Capturer {
         self.engine.get_output_frame_size()
     }
 
-    pub fn raw(&self) -> RawCapturer {
-        RawCapturer { capturer: self }
+    pub fn raw(&self) -> RawCapturer<'_> {
+        RawCapturer { _capturer: self }
     }
 }
 
 pub struct RawCapturer<'a> {
-    capturer: &'a Capturer,
+    _capturer: &'a Capturer,
 }

@@ -1,18 +1,12 @@
 use crate::{
     capturer::{Area, Options, Point, Resolution, Size},
     frame::{AudioFormat, AudioFrame, BGRAFrame, Frame, FrameType, VideoFrame},
-    targets::{self, get_scale_factor, Target},
+    targets::{self, Target},
 };
-use ::windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use cpal::{
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-    StreamInstant,
-};
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::{cmp, time::Duration};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::time::{Duration, SystemTime};
 use std::{
-    os::windows,
-    ptr::null_mut,
+    cmp,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
 };
 use windows_capture::{
@@ -31,8 +25,9 @@ use windows_capture::{
 struct Capturer {
     pub tx: mpsc::Sender<Frame>,
     pub crop: Option<Area>,
-    pub start_time: (i64, SystemTime),
-    pub perf_freq: i64,
+    /// First frame's system-relative timestamp and the wall-clock instant it
+    /// was received, used to report later frames on the same wall clock.
+    pub frame_time: Option<(i64, SystemTime)>,
 }
 
 #[derive(Clone)]
@@ -55,19 +50,7 @@ impl GraphicsCaptureApiHandler for Capturer {
         Ok(Self {
             tx: context.flags.tx,
             crop: context.flags.crop,
-            start_time: (
-                unsafe {
-                    let mut time = 0;
-                    QueryPerformanceCounter(&mut time);
-                    time
-                },
-                SystemTime::now(),
-            ),
-            perf_freq: unsafe {
-                let mut freq = 0;
-                QueryPerformanceFrequency(&mut freq);
-                freq
-            },
+            frame_time: None,
         })
     }
 
@@ -76,14 +59,19 @@ impl GraphicsCaptureApiHandler for Capturer {
         frame: &mut WCFrame,
         _: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        let elapsed = frame.timespan().Duration - self.start_time.0;
-        let display_time = self
-            .start_time
-            .1
-            .checked_add(Duration::from_secs_f64(
-                elapsed as f64 / self.perf_freq as f64,
-            ))
-            .unwrap();
+        // `SystemRelativeTime` is in 100 ns units.
+        let timestamp = frame.timestamp().Duration;
+        let display_time = match self.frame_time {
+            Some((base, wall_time)) => {
+                let elapsed = timestamp.saturating_sub(base).max(0) as u64;
+                wall_time + Duration::from_nanos(elapsed * 100)
+            }
+            None => {
+                let wall_time = SystemTime::now();
+                self.frame_time = Some((timestamp, wall_time));
+                wall_time
+            }
+        };
 
         match &self.crop {
             Some(cropped_area) => {
@@ -104,11 +92,6 @@ impl GraphicsCaptureApiHandler for Capturer {
                     Err(_) => return Err(("Failed to get raw buffer").into()),
                 };
 
-                let current_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("Failed to get current time")
-                    .as_nanos() as u64;
-
                 let bgr_frame = BGRAFrame {
                     display_time,
                     width: cropped_area.size.width as i32,
@@ -123,10 +106,6 @@ impl GraphicsCaptureApiHandler for Capturer {
                 let mut frame_buffer = frame.buffer().unwrap();
                 let raw_frame_buffer = frame_buffer.as_raw_buffer();
                 let frame_data = raw_frame_buffer.to_vec();
-                let current_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("Failed to get current time")
-                    .as_nanos() as u64;
                 let bgr_frame = BGRAFrame {
                     display_time,
                     width: frame.width() as i32,
@@ -178,9 +157,20 @@ struct FlagStruct {
 
 #[derive(Debug)]
 pub enum CreateCapturerError {
-    AudioStreamConfig(cpal::DefaultStreamConfigError),
-    BuildAudioStream(cpal::BuildStreamError),
+    AudioStreamConfig(cpal::Error),
+    BuildAudioStream(cpal::Error),
 }
+
+impl std::fmt::Display for CreateCapturerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AudioStreamConfig(e) => write!(f, "Audio stream configuration error: {e}"),
+            Self::BuildAudioStream(e) => write!(f, "Failed to build audio stream: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CreateCapturerError {}
 
 pub fn create_capturer(
     options: &Options,
@@ -202,10 +192,11 @@ pub fn create_capturer(
     };
 
     let draw_border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-        options
-            .show_highlight
-            .then_some(DrawBorderSettings::WithBorder)
-            .unwrap_or(DrawBorderSettings::WithoutBorder)
+        if options.show_highlight {
+            DrawBorderSettings::WithBorder
+        } else {
+            DrawBorderSettings::WithoutBorder
+        }
     } else {
         DrawBorderSettings::Default
     };
@@ -264,11 +255,6 @@ pub fn create_capturer(
 }
 
 pub fn get_output_frame_size(options: &Options) -> [u32; 2] {
-    let target = options
-        .target
-        .clone()
-        .unwrap_or_else(|| Target::Display(targets::get_main_display()));
-
     let crop_area = get_crop_area(options);
 
     let mut output_width = (crop_area.size.width) as u32;
@@ -292,7 +278,7 @@ pub fn get_output_frame_size(options: &Options) -> [u32; 2] {
     [output_width, output_height]
 }
 
-fn get_absolute_value(value: f64, scale_factor: f64) -> f64 {
+fn get_absolute_value(value: f64, _scale_factor: f64) -> f64 {
     let value = (value).floor();
     value + value % 2.0
 }
@@ -341,31 +327,32 @@ enum AudioStreamControl {
     Stop,
 }
 
+type AudioSample = (Vec<u8>, cpal::InputCallbackInfo, SystemTime);
+type AudioSampleResult = Result<AudioSample, cpal::Error>;
+
 fn build_audio_stream(
-    sample_tx: mpsc::Sender<
-        Result<(Vec<u8>, cpal::InputCallbackInfo, SystemTime), cpal::StreamError>,
-    >,
+    sample_tx: mpsc::Sender<AudioSampleResult>,
 ) -> Result<(cpal::Stream, cpal::SupportedStreamConfig), CreateCapturerError> {
     let host = cpal::default_host();
     let output_device =
         host.default_output_device()
-            .ok_or(CreateCapturerError::AudioStreamConfig(
-                cpal::DefaultStreamConfigError::DeviceNotAvailable,
-            ))?;
+            .ok_or(CreateCapturerError::AudioStreamConfig(cpal::Error::new(
+                cpal::ErrorKind::DeviceNotAvailable,
+            )))?;
     let supported_config = output_device
         .default_output_config()
         .map_err(CreateCapturerError::AudioStreamConfig)?;
-    let config = supported_config.clone().into();
+    let config = supported_config.config();
 
     let stream = output_device
         .build_input_stream_raw(
-            &config,
+            config,
             supported_config.sample_format(),
             {
                 let sample_tx = sample_tx.clone();
                 move |data, info: &cpal::InputCallbackInfo| {
                     sample_tx
-                        .send(Ok((data.bytes().to_vec(), info.clone(), SystemTime::now())))
+                        .send(Ok((data.bytes().to_vec(), *info, SystemTime::now())))
                         .unwrap();
                 }
             },
@@ -422,7 +409,8 @@ fn spawn_audio_stream(
                 Err(_) => return,
             };
 
-            let (data, info, timestamp) = match sample_rx.recv_timeout(Duration::from_millis(100)) {
+            let (data, _info, timestamp) = match sample_rx.recv_timeout(Duration::from_millis(100))
+            {
                 Ok(Ok(data)) => data,
                 Err(RecvTimeoutError::Timeout) => {
                     continue;
@@ -441,11 +429,11 @@ fn spawn_audio_stream(
                 false,
                 data,
                 sample_count,
-                config.sample_rate().0,
+                config.sample_rate(),
                 timestamp,
             );
 
-            if let Err(_) = tx.send(Frame::Audio(frame)) {
+            if tx.send(Frame::Audio(frame)).is_err() {
                 return;
             };
         }
