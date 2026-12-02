@@ -10,44 +10,58 @@ pub fn get_all_targets() -> Vec<Target> {
     let mut targets: Vec<Target> = Vec::new();
 
     // Add displays to targets
-    let displays = Monitor::enumerate().expect("Failed to enumerate monitors");
-    for display in displays {
-        let id = display.as_raw_hmonitor() as u32;
-        let title = display.device_name().expect("Failed to get monitor name");
+    if let Ok(displays) = Monitor::enumerate() {
+        for display in displays {
+            let id = display.as_raw_hmonitor() as u32;
+            let title = display
+                .device_name()
+                .unwrap_or_else(|_| String::from("Unknown display"));
 
-        let target = Target::Display(super::Display {
-            id,
-            title,
-            raw_handle: HMONITOR(display.as_raw_hmonitor()),
-        });
-        targets.push(target);
+            let target = Target::Display(super::Display {
+                id,
+                title,
+                raw_handle: HMONITOR(display.as_raw_hmonitor()),
+            });
+            targets.push(target);
+        }
     }
 
     // Add windows to targets
-    let windows = Window::enumerate().expect("Failed to enumerate windows");
-    for window in windows {
-        let id = window.as_raw_hwnd() as u32;
-        let title = window.title().unwrap().to_string();
+    if let Ok(windows) = Window::enumerate() {
+        for window in windows {
+            let id = window.as_raw_hwnd() as u32;
+            let title = window.title().unwrap_or_default().to_string();
 
-        let target = Target::Window(super::Window {
-            id,
-            title,
-            raw_handle: HWND(window.as_raw_hwnd()),
-        });
-        targets.push(target);
+            let target = Target::Window(super::Window {
+                id,
+                title,
+                raw_handle: HWND(window.as_raw_hwnd()),
+            });
+            targets.push(target);
+        }
     }
 
     targets
 }
 
 pub fn get_main_display() -> Display {
-    let display = Monitor::primary().expect("Failed to get primary monitor");
-    let id = display.as_raw_hmonitor() as u32;
+    let display = Monitor::primary()
+        .ok()
+        .or_else(|| Monitor::enumerate().ok().and_then(|v| v.into_iter().next()));
 
-    Display {
-        id,
-        title: display.device_name().expect("Failed to get monitor name"),
-        raw_handle: HMONITOR(display.as_raw_hmonitor()),
+    match display {
+        Some(display) => Display {
+            id: display.as_raw_hmonitor() as u32,
+            title: display
+                .device_name()
+                .unwrap_or_else(|_| String::from("Unknown display")),
+            raw_handle: HMONITOR(display.as_raw_hmonitor()),
+        },
+        None => Display {
+            id: 0,
+            title: String::from("Unknown display"),
+            raw_handle: HMONITOR::default(),
+        },
     }
 }
 
@@ -97,8 +111,8 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
             let monitor = Monitor::from_raw_hmonitor(display.raw_handle.0);
 
             (
-                monitor.width().unwrap() as u64,
-                monitor.height().unwrap() as u64,
+                monitor.width().unwrap_or(0) as u64,
+                monitor.height().unwrap_or(0) as u64,
             )
         }
     }

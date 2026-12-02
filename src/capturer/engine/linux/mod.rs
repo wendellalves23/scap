@@ -31,7 +31,7 @@ use pw::{
 
 use crate::{
     capturer::Options,
-    frame::{BGRxFrame, Frame, RGBFrame, RGBxFrame, VideoFrame, XBGRFrame},
+    frame::{BGRAFrame, BGRxFrame, Frame, RGBFrame, RGBxFrame, VideoFrame, XBGRFrame},
 };
 
 use self::{error::LinCapError, portal::ScreenCastPortal};
@@ -61,6 +61,13 @@ impl ListenerUserData {
     }
 }
 
+fn rgba_to_bgra(mut data: Vec<u8>) -> Vec<u8> {
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    data
+}
+
 fn param_changed_callback(
     _stream: &Stream,
     user_data: &mut ListenerUserData,
@@ -82,11 +89,10 @@ fn param_changed_callback(
         return;
     }
 
-    user_data
-        .format
-        .parse(param)
-        // TODO: Tell library user of the error
-        .expect("Failed to parse format parameter");
+    if let Err(e) = user_data.format.parse(param) {
+        eprintln!("pipewire: Failed to parse format parameter: {e}");
+        STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn state_changed_callback(
@@ -103,11 +109,11 @@ fn state_changed_callback(
 
 unsafe fn get_timestamp(buffer: *mut spa_buffer) -> i64 {
     let n_metas = (*buffer).n_metas;
-    if n_metas > 0 {
+    if n_metas > 0 && !(*buffer).metas.is_null() {
         let mut meta_ptr = (*buffer).metas;
         let metas_end = (*buffer).metas.wrapping_add(n_metas as usize);
         while meta_ptr != metas_end {
-            if (*meta_ptr).type_ == SPA_META_Header {
+            if (*meta_ptr).type_ == SPA_META_Header && !(*meta_ptr).data.is_null() {
                 let meta_header: &mut spa_meta_header =
                     &mut *((*meta_ptr).data as *mut spa_meta_header);
                 return meta_header.pts;
@@ -132,8 +138,8 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
             let display_time = user_data.display_time(timestamp);
 
             let n_datas = unsafe { (*buffer).n_datas };
-            if n_datas < 1 {
-                return;
+            if n_datas < 1 || unsafe { (*buffer).datas.is_null() } {
+                break 'outside;
             }
             let frame_size = user_data.format.size();
             let frame_data: Vec<u8> = unsafe {
@@ -144,34 +150,50 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
                 .to_vec()
             };
 
-            if let Err(e) = match user_data.format.format() {
-                VideoFormat::RGBx => user_data.tx.send(Frame::Video(VideoFrame::RGBx(RGBxFrame {
+            let width = frame_size.width as i32;
+            let height = frame_size.height as i32;
+            let frame = match user_data.format.format() {
+                VideoFormat::RGBx => Some(Frame::Video(VideoFrame::RGBx(RGBxFrame {
                     display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
+                    width,
+                    height,
                     data: frame_data,
                 }))),
-                VideoFormat::RGB => user_data.tx.send(Frame::Video(VideoFrame::RGB(RGBFrame {
+                VideoFormat::RGB => Some(Frame::Video(VideoFrame::RGB(RGBFrame {
                     display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
+                    width,
+                    height,
                     data: frame_data,
                 }))),
-                VideoFormat::xBGR => user_data.tx.send(Frame::Video(VideoFrame::XBGR(XBGRFrame {
+                VideoFormat::xBGR => Some(Frame::Video(VideoFrame::XBGR(XBGRFrame {
                     display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
+                    width,
+                    height,
                     data: frame_data,
                 }))),
-                VideoFormat::BGRx => user_data.tx.send(Frame::Video(VideoFrame::BGRx(BGRxFrame {
+                VideoFormat::BGRx => Some(Frame::Video(VideoFrame::BGRx(BGRxFrame {
                     display_time,
-                    width: frame_size.width as i32,
-                    height: frame_size.height as i32,
+                    width,
+                    height,
                     data: frame_data,
                 }))),
-                _ => panic!("Unsupported frame format received"),
-            } {
-                eprintln!("{e}");
+                VideoFormat::RGBA => Some(Frame::Video(VideoFrame::BGRA(BGRAFrame {
+                    display_time,
+                    width,
+                    height,
+                    data: rgba_to_bgra(frame_data),
+                }))),
+                format => {
+                    eprintln!("pipewire: unsupported frame format {format:?}");
+                    STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+            };
+
+            if let Some(frame) = frame {
+                if user_data.tx.send(frame).is_err() {
+                    STREAM_STATE_CHANGED_TO_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     } else {
@@ -185,7 +207,7 @@ fn process_callback(stream: &Stream, user_data: &mut ListenerUserData) {
 fn pipewire_capturer(
     options: Options,
     tx: mpsc::Sender<Frame>,
-    ready_sender: &SyncSender<bool>,
+    ready_sender: &SyncSender<Result<(), String>>,
     stream_id: u32,
 ) -> Result<(), LinCapError> {
     pw::init();
@@ -289,10 +311,11 @@ fn pipewire_capturer(
     .0
     .into_inner();
 
-    let mut params = [
-        pw::spa::pod::Pod::from_bytes(&values).unwrap(),
-        pw::spa::pod::Pod::from_bytes(&metas_values).unwrap(),
-    ];
+    let format_pod = pw::spa::pod::Pod::from_bytes(&values)
+        .ok_or_else(|| LinCapError::new(String::from("Failed to read format pod")))?;
+    let metas_pod = pw::spa::pod::Pod::from_bytes(&metas_values)
+        .ok_or_else(|| LinCapError::new(String::from("Failed to read meta pod")))?;
+    let mut params = [format_pod, metas_pod];
 
     stream.connect(
         Direction::Input,
@@ -301,7 +324,7 @@ fn pipewire_capturer(
         &mut params,
     )?;
 
-    ready_sender.send(true)?;
+    ready_sender.send(Ok(()))?;
 
     while CAPTURER_STATE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
         std::thread::sleep(Duration::from_millis(10));
@@ -328,15 +351,11 @@ pub struct LinuxCapturer {
 }
 
 impl LinuxCapturer {
-    // TODO: Error handling
-    pub fn new(options: &Options, tx: mpsc::Sender<Frame>) -> Self {
-        let connection =
-            dbus::blocking::Connection::new_session().expect("Failed to create dbus connection");
+    pub fn new(options: &Options, tx: mpsc::Sender<Frame>) -> Result<Self, LinCapError> {
+        let connection = dbus::blocking::Connection::new_session()?;
         let stream_id = ScreenCastPortal::new(&connection)
-            .show_cursor(options.show_cursor)
-            .expect("Unsupported cursor mode")
-            .create_stream()
-            .expect("Failed to get screencast stream")
+            .show_cursor(options.show_cursor)?
+            .create_stream()?
             .pw_node_id();
 
         // TODO: Fix this hack
@@ -344,20 +363,32 @@ impl LinuxCapturer {
         let (ready_sender, ready_recv) = sync_channel(1);
         let capturer_join_handle = std::thread::spawn(move || {
             let res = pipewire_capturer(options, tx, &ready_sender, stream_id);
-            if res.is_err() {
-                ready_sender.send(false)?;
+            if let Err(e) = &res {
+                // If setup already reported success, the receiver is gone or
+                // has the success message. Either way this is a no-op.
+                let _ = ready_sender.try_send(Err(e.to_string()));
             }
             res
         });
 
-        if !ready_recv.recv().expect("Failed to receive") {
-            panic!("Failed to setup capturer");
+        match ready_recv.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                let _ = capturer_join_handle.join();
+                return Err(LinCapError::new(message));
+            }
+            Err(_) => {
+                let _ = capturer_join_handle.join();
+                return Err(LinCapError::new(String::from(
+                    "Capture thread stopped before setup completed",
+                )));
+            }
         }
 
-        Self {
+        Ok(Self {
             capturer_join_handle: Some(capturer_join_handle),
             _connection: connection,
-        }
+        })
     }
 
     pub fn start_capture(&self) {
@@ -367,8 +398,10 @@ impl LinuxCapturer {
     pub fn stop_capture(&mut self) {
         CAPTURER_STATE.store(2, std::sync::atomic::Ordering::Relaxed);
         if let Some(handle) = self.capturer_join_handle.take() {
-            if let Err(e) = handle.join().expect("Failed to join capturer thread") {
-                eprintln!("Error occured capturing: {e}");
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("Error occurred capturing: {e}"),
+                Err(_) => eprintln!("Capture thread panicked"),
             }
         }
         CAPTURER_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -376,7 +409,16 @@ impl LinuxCapturer {
     }
 }
 
-pub fn create_capturer(options: &Options, tx: mpsc::Sender<Frame>) -> LinuxCapturer {
+impl Drop for LinuxCapturer {
+    fn drop(&mut self) {
+        self.stop_capture();
+    }
+}
+
+pub fn create_capturer(
+    options: &Options,
+    tx: mpsc::Sender<Frame>,
+) -> Result<LinuxCapturer, LinCapError> {
     LinuxCapturer::new(options, tx)
 }
 
@@ -402,5 +444,13 @@ mod tests {
         );
         // A timestamp older than the anchor cannot move the clock backwards.
         assert_eq!(user_data.display_time(0), first);
+    }
+
+    #[test]
+    fn rgba_pixels_convert_to_bgra() {
+        assert_eq!(
+            rgba_to_bgra(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            vec![3, 2, 1, 4, 7, 6, 5, 8]
+        );
     }
 }

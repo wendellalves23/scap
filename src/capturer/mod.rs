@@ -35,9 +35,7 @@ impl Resolution {
             Resolution::_1440p => [2560, (2560_f32 / aspect_ratio).floor() as u32],
             Resolution::_2160p => [3840, (3840_f32 / aspect_ratio).floor() as u32],
             Resolution::_4320p => [7680, (7680_f32 / aspect_ratio).floor() as u32],
-            Resolution::Captured => {
-                panic!(".value should not be called when Resolution type is Captured")
-            }
+            Resolution::Captured => [0, 0],
         }
     }
 }
@@ -86,6 +84,9 @@ pub struct Capturer {
 pub enum CapturerBuildError {
     NotSupported,
     PermissionNotGranted,
+    /// The platform capture backend could not be set up. The message is
+    /// suitable for showing to the user.
+    Backend(String),
 }
 
 impl std::fmt::Display for CapturerBuildError {
@@ -95,11 +96,20 @@ impl std::fmt::Display for CapturerBuildError {
             CapturerBuildError::PermissionNotGranted => {
                 write!(f, "Permission to capture the screen is not granted")
             }
+            CapturerBuildError::Backend(message) => {
+                write!(f, "Failed to start screen capture: {message}")
+            }
         }
     }
 }
 
 impl Error for CapturerBuildError {}
+
+impl From<engine::EngineError> for CapturerBuildError {
+    fn from(error: engine::EngineError) -> Self {
+        Self::Backend(error.to_string())
+    }
+}
 
 impl Capturer {
     /// Build a new [Capturer] instance with the provided options
@@ -113,7 +123,7 @@ impl Capturer {
         }
 
         let (tx, rx) = mpsc::channel();
-        let engine = engine::Engine::new(&options, tx);
+        let engine = engine::Engine::try_new(&options, tx).map_err(CapturerBuildError::from)?;
 
         Ok(Capturer { engine, rx })
     }
@@ -153,4 +163,20 @@ impl Capturer {
 
 pub struct RawCapturer<'a> {
     _capturer: &'a Capturer,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_errors_are_reported() {
+        let error: CapturerBuildError = engine::EngineError::new("portal cancelled").into();
+
+        assert!(matches!(error, CapturerBuildError::Backend(_)));
+        assert_eq!(
+            error.to_string(),
+            "Failed to start screen capture: portal cancelled"
+        );
+    }
 }

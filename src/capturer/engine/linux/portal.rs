@@ -176,7 +176,11 @@ macro_rules! match_response {
                     "The user interaction was ended in some other way",
                 )));
             }
-            _ => unreachable!(),
+            other => {
+                return Err(LinCapError::new(format!(
+                    "Unexpected screen-cast portal response: {other}"
+                )));
+            }
         }
     };
 }
@@ -253,8 +257,9 @@ impl<'a> ScreenCastPortal<'a> {
         connection.add_match(
             rule,
             move |res: OrgFreedesktopPortalRequestResponse, _chuh, _msg| {
-                let mut response = response.lock().expect("Failed to lock response mutex");
-                *response = Some(res);
+                if let Ok(mut response) = response.lock() {
+                    *response = Some(res);
+                }
                 got_response_clone.store(true, std::sync::atomic::Ordering::Relaxed);
                 false
             },

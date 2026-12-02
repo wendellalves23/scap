@@ -21,7 +21,9 @@ impl AudioFrame {
         rate: u32,
         timestamp: SystemTime,
     ) -> Self {
-        assert!(data.len() >= sample_count * format.sample_size() * channels as usize);
+        let bytes_per_sample = format.sample_size() * channels as usize;
+        let available_samples = data.len().checked_div(bytes_per_sample).unwrap_or(0);
+        let sample_count = sample_count.min(available_samples);
 
         Self {
             format,
@@ -94,6 +96,9 @@ pub enum AudioFormat {
     U64,
     F32,
     F64,
+    /// A format this build cannot interpret. Callers should skip the frame
+    /// rather than pass it on with the wrong sample size.
+    Unknown,
 }
 
 impl AudioFormat {
@@ -109,7 +114,7 @@ impl AudioFormat {
             Self::U64 => std::mem::size_of::<u64>(),
             Self::F32 => std::mem::size_of::<f32>(),
             Self::F64 => std::mem::size_of::<f64>(),
-            // v => panic!("Sample format {v:?} not supported"),
+            Self::Unknown => 0,
         }
     }
 }
@@ -128,7 +133,27 @@ impl From<cpal::SampleFormat> for AudioFormat {
             cpal::SampleFormat::U16 => Self::U16,
             cpal::SampleFormat::U32 => Self::U32,
             cpal::SampleFormat::U64 => Self::U64,
-            _ => panic!("sample format {value:?} not supported"),
+            _ => Self::Unknown,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_audio_data_is_clamped_instead_of_panicking() {
+        let frame = AudioFrame::new(
+            AudioFormat::U8,
+            2,
+            false,
+            vec![0; 3],
+            8,
+            48_000,
+            SystemTime::now(),
+        );
+
+        assert_eq!(frame.sample_count(), 1);
     }
 }

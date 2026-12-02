@@ -84,13 +84,15 @@ impl GraphicsCaptureApiHandler for Capturer {
                 // crop the frame
                 let mut cropped_buffer = frame
                     .buffer_crop(start_x, start_y, end_x, end_y)
-                    .expect("Failed to crop buffer");
+                    .map_err(|e| -> Self::Error { format!("Failed to crop buffer: {e}").into() })?;
 
                 // get raw frame buffer
-                let raw_frame_buffer = match cropped_buffer.as_nopadding_buffer() {
-                    Ok(buffer) => buffer,
-                    Err(_) => return Err(("Failed to get raw buffer").into()),
-                };
+                let raw_frame_buffer =
+                    cropped_buffer
+                        .as_nopadding_buffer()
+                        .map_err(|e| -> Self::Error {
+                            format!("Failed to get raw frame buffer: {e}").into()
+                        })?;
 
                 let bgr_frame = BGRAFrame {
                     display_time,
@@ -99,11 +101,15 @@ impl GraphicsCaptureApiHandler for Capturer {
                     data: raw_frame_buffer.to_vec(),
                 };
 
-                let _ = self.tx.send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
+                self.tx
+                    .send(Frame::Video(VideoFrame::BGRA(bgr_frame)))
+                    .map_err(|_| -> Self::Error { "Capture receiver closed".into() })?;
             }
             None => {
                 // get raw frame buffer
-                let mut frame_buffer = frame.buffer().unwrap();
+                let mut frame_buffer = frame.buffer().map_err(|e| -> Self::Error {
+                    format!("Failed to get frame buffer: {e}").into()
+                })?;
                 let raw_frame_buffer = frame_buffer.as_raw_buffer();
                 let frame_data = raw_frame_buffer.to_vec();
                 let bgr_frame = BGRAFrame {
@@ -113,7 +119,9 @@ impl GraphicsCaptureApiHandler for Capturer {
                     data: frame_data,
                 };
 
-                let _ = self.tx.send(Frame::Video(VideoFrame::BGRA(bgr_frame)));
+                self.tx
+                    .send(Frame::Video(VideoFrame::BGRA(bgr_frame)))
+                    .map_err(|_| -> Self::Error { "Capture receiver closed".into() })?;
             }
         }
         Ok(())
@@ -126,26 +134,41 @@ impl GraphicsCaptureApiHandler for Capturer {
 }
 
 impl WCStream {
-    pub fn start_capture(&mut self) {
+    pub fn start_capture(&mut self) -> Result<(), CreateCapturerError> {
+        if let Some(capture_control) = self.capture_control.take() {
+            let _ = capture_control.stop();
+        }
+
         let cc = match &self.settings {
-            Settings::Display(st) => Capturer::start_free_threaded(st.to_owned()).unwrap(),
-            Settings::Window(st) => Capturer::start_free_threaded(st.to_owned()).unwrap(),
-        };
+            Settings::Display(st) => Capturer::start_free_threaded(st.to_owned()),
+            Settings::Window(st) => Capturer::start_free_threaded(st.to_owned()),
+        }
+        .map_err(|e| CreateCapturerError::CaptureStart(e.to_string()))?;
 
         if let Some(audio_stream) = &self.audio_stream {
             let _ = audio_stream.ctrl_tx.send(AudioStreamControl::Start);
         }
 
-        self.capture_control = Some(cc)
+        self.capture_control = Some(cc);
+        Ok(())
     }
 
     pub fn stop_capture(&mut self) {
-        let capture_control = self.capture_control.take().unwrap();
-        let _ = capture_control.stop();
+        if let Some(capture_control) = self.capture_control.take() {
+            if let Err(e) = capture_control.stop() {
+                eprintln!("Failed to stop screen capture: {e}");
+            }
+        }
 
         if let Some(audio_stream) = &self.audio_stream {
             let _ = audio_stream.ctrl_tx.send(AudioStreamControl::Stop);
         }
+    }
+}
+
+impl Drop for WCStream {
+    fn drop(&mut self) {
+        self.stop_capture();
     }
 }
 
@@ -159,6 +182,8 @@ struct FlagStruct {
 pub enum CreateCapturerError {
     AudioStreamConfig(cpal::Error),
     BuildAudioStream(cpal::Error),
+    AudioStreamThread(String),
+    CaptureStart(String),
 }
 
 impl std::fmt::Display for CreateCapturerError {
@@ -166,6 +191,8 @@ impl std::fmt::Display for CreateCapturerError {
         match self {
             Self::AudioStreamConfig(e) => write!(f, "Audio stream configuration error: {e}"),
             Self::BuildAudioStream(e) => write!(f, "Failed to build audio stream: {e}"),
+            Self::AudioStreamThread(message) => write!(f, "Audio capture thread failed: {message}"),
+            Self::CaptureStart(message) => write!(f, "Failed to start screen capture: {message}"),
         }
     }
 }
@@ -239,7 +266,11 @@ pub fn create_capturer(
         match ready_rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
-            Err(_) => panic!("Audio spawn panicked"),
+            Err(_) => {
+                return Err(CreateCapturerError::AudioStreamThread(String::from(
+                    "thread stopped before setup completed",
+                )))
+            }
         }
 
         Some(AudioStreamHandle { ctrl_tx })
@@ -351,9 +382,7 @@ fn build_audio_stream(
             {
                 let sample_tx = sample_tx.clone();
                 move |data, info: &cpal::InputCallbackInfo| {
-                    sample_tx
-                        .send(Ok((data.bytes().to_vec(), *info, SystemTime::now())))
-                        .unwrap();
+                    let _ = sample_tx.send(Ok((data.bytes().to_vec(), *info, SystemTime::now())));
                 }
             },
             move |e| {
@@ -393,7 +422,10 @@ fn spawn_audio_stream(
 
         match ctrl {
             AudioStreamControl::Start => {
-                stream.play().unwrap();
+                if let Err(e) = stream.play() {
+                    eprintln!("Failed to start audio capture: {e}");
+                    return;
+                }
             }
             AudioStreamControl::Stop => {
                 return;
@@ -401,6 +433,13 @@ fn spawn_audio_stream(
         }
 
         let audio_format = AudioFormat::from(config.sample_format());
+        if let AudioFormat::Unknown = audio_format {
+            eprintln!(
+                "Unsupported audio sample format: {:?}",
+                config.sample_format()
+            );
+            return;
+        }
 
         loop {
             match ctrl_rx.try_recv() {

@@ -122,21 +122,43 @@ pub fn convert_bgra_to_rgb(frame_data: Vec<u8>) -> Vec<u8> {
 }
 
 pub fn get_cropped_data(data: Vec<u8>, cur_width: i32, height: i32, width: i32) -> Vec<u8> {
-    if data.len() as i32 != height * cur_width * 4 {
-        data
-    } else {
-        let mut cropped_data: Vec<u8> = vec![0; (4 * height * width).try_into().unwrap()];
-        let mut cropped_data_index = 0;
+    let expected_len = height
+        .checked_mul(cur_width)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| usize::try_from(n).ok());
+    let row_bytes = cur_width
+        .checked_mul(4)
+        .and_then(|n| usize::try_from(n).ok());
+    let cropped_row_bytes = width.checked_mul(4).and_then(|n| usize::try_from(n).ok());
+    let cropped_len = height
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| usize::try_from(n).ok());
 
-        for (i, item) in data.iter().enumerate() {
-            let x = i as i32 % (cur_width * 4);
-            if x < (width * 4) {
-                cropped_data[cropped_data_index] = *item;
-                cropped_data_index += 1;
-            }
-        }
-        cropped_data
+    let (Some(expected_len), Some(row_bytes), Some(cropped_row_bytes), Some(cropped_len)) =
+        (expected_len, row_bytes, cropped_row_bytes, cropped_len)
+    else {
+        return data;
+    };
+
+    if data.len() != expected_len {
+        return data;
     }
+
+    let mut cropped_data: Vec<u8> = vec![0; cropped_len];
+    let mut cropped_data_index = 0;
+
+    for (i, item) in data.iter().enumerate() {
+        let x = i % row_bytes;
+        if x < cropped_row_bytes {
+            if let Some(slot) = cropped_data.get_mut(cropped_data_index) {
+                *slot = *item;
+            }
+            cropped_data_index += 1;
+        }
+    }
+
+    cropped_data
 }
 
 #[cfg(test)]
@@ -181,5 +203,15 @@ mod tests {
         expected.append(rgba!(7));
         expected.append(rgba!(8));
         assert_eq!(get_cropped_data(data, 3, 3, 2), expected)
+    }
+
+    #[test]
+    fn invalid_crop_dimensions_return_the_input() {
+        let data = vec![1, 2, 3, 4];
+
+        assert_eq!(
+            get_cropped_data(data.clone(), i32::MAX, i32::MAX, i32::MAX),
+            data
+        );
     }
 }

@@ -31,8 +31,8 @@ impl From<pipewire::Error> for LinCapError {
     }
 }
 
-impl From<std::sync::mpsc::SendError<bool>> for LinCapError {
-    fn from(e: std::sync::mpsc::SendError<bool>) -> Self {
+impl<T> From<std::sync::mpsc::SendError<T>> for LinCapError {
+    fn from(e: std::sync::mpsc::SendError<T>) -> Self {
         Self::new(e.to_string())
     }
 }

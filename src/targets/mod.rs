@@ -75,7 +75,13 @@ pub fn get_main_display() -> Display {
     return win::get_main_display();
 
     #[cfg(target_os = "linux")]
-    unreachable!();
+    {
+        // Linux targets come from the portal, not this helper.
+        Display {
+            id: 0,
+            title: String::from("Unknown display"),
+        }
+    }
 }
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -89,6 +95,6 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
     #[cfg(target_os = "linux")]
     {
         let _ = target;
-        unreachable!();
+        (0, 0)
     }
 }

@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use std::{error::Error, fmt, sync::mpsc};
 
 use super::Options;
 use crate::frame::Frame;
@@ -19,6 +19,27 @@ pub type ChannelItem = (
 );
 #[cfg(not(target_os = "macos"))]
 pub type ChannelItem = Frame;
+
+#[derive(Debug)]
+pub(crate) struct EngineError {
+    message: String,
+}
+
+impl EngineError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for EngineError {}
 
 pub fn get_output_frame_size(options: &Options) -> [u32; 2] {
     #[cfg(target_os = "linux")]
@@ -43,7 +64,10 @@ pub fn get_output_frame_size(options: &Options) -> [u32; 2] {
 
 pub struct Engine {
     options: Options,
+    inner: Result<EngineInner, EngineError>,
+}
 
+struct EngineInner {
     #[cfg(target_os = "macos")]
     mac: (
         cidre::arc::R<mac::Capturer>,
@@ -60,74 +84,103 @@ pub struct Engine {
     linux: linux::LinuxCapturer,
 }
 
-impl Engine {
-    pub fn new(options: &Options, tx: mpsc::Sender<ChannelItem>) -> Engine {
+impl EngineInner {
+    fn new(options: &Options, tx: mpsc::Sender<ChannelItem>) -> Result<Self, EngineError> {
         #[cfg(target_os = "macos")]
         {
             let error_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mac = mac::create_capturer(options, tx, error_flag.clone()).unwrap();
+            let mac = mac::create_capturer(options, tx, error_flag.clone())
+                .map_err(|e| EngineError::new(e.to_string()))?;
 
-            Engine {
-                mac,
-                error_flag,
-                options: (*options).clone(),
-            }
+            Ok(Self { mac, error_flag })
         }
 
         #[cfg(target_os = "windows")]
         {
-            let win = win::create_capturer(options, tx).unwrap();
-            Engine {
-                win,
-                options: (*options).clone(),
-            }
+            let win =
+                win::create_capturer(options, tx).map_err(|e| EngineError::new(e.to_string()))?;
+            Ok(Self { win })
         }
 
         #[cfg(target_os = "linux")]
         {
-            let linux = linux::create_capturer(options, tx);
-            Engine {
-                linux,
-                options: (*options).clone(),
-            }
+            let linux =
+                linux::create_capturer(options, tx).map_err(|e| EngineError::new(e.to_string()))?;
+            Ok(Self { linux })
+        }
+    }
+}
+
+impl Engine {
+    /// Build an engine. This low-level constructor is kept for callers that
+    /// already use it; [Capturer](crate::capturer::Capturer) uses
+    /// [`Engine::try_new`] so it can report setup failures.
+    pub fn new(options: &Options, tx: mpsc::Sender<ChannelItem>) -> Engine {
+        Engine {
+            options: options.clone(),
+            inner: EngineInner::new(options, tx),
         }
     }
 
+    pub(crate) fn try_new(
+        options: &Options,
+        tx: mpsc::Sender<ChannelItem>,
+    ) -> Result<Engine, EngineError> {
+        Ok(Engine {
+            options: options.clone(),
+            inner: Ok(EngineInner::new(options, tx)?),
+        })
+    }
+
     pub fn start(&mut self) {
+        let Ok(inner) = &mut self.inner else {
+            return;
+        };
+
         #[cfg(target_os = "macos")]
         {
             use futures::executor::block_on;
 
-            block_on(self.mac.2.start()).expect("Failed to start capture");
+            if let Err(e) = block_on(inner.mac.2.start()) {
+                eprintln!("Failed to start capture: {e:?}");
+            }
         }
 
         #[cfg(target_os = "windows")]
         {
-            self.win.start_capture();
+            if let Err(e) = inner.win.start_capture() {
+                eprintln!("Failed to start capture: {e}");
+            }
         }
 
         #[cfg(target_os = "linux")]
         {
-            self.linux.start_capture();
+            inner.linux.start_capture();
         }
     }
 
     pub fn stop(&mut self) {
+        let Ok(inner) = &mut self.inner else {
+            return;
+        };
+
         #[cfg(target_os = "macos")]
         {
             use futures::executor::block_on;
 
-            block_on(self.mac.2.stop()).expect("Failed to stop capture");
+            if let Err(e) = block_on(inner.mac.2.stop()) {
+                eprintln!("Failed to stop capture: {e:?}");
+            }
         }
 
         #[cfg(target_os = "windows")]
         {
-            self.win.stop_capture();
+            inner.win.stop_capture();
         }
 
         #[cfg(target_os = "linux")]
         {
-            self.linux.stop_capture();
+            inner.linux.stop_capture();
         }
     }
 
@@ -136,11 +189,18 @@ impl Engine {
     }
 
     pub fn process_channel_item(&self, data: ChannelItem) -> Option<Frame> {
+        let Ok(inner) = &self.inner else {
+            return None;
+        };
+
         #[cfg(target_os = "macos")]
         {
             mac::process_sample_buffer(data.0, data.1, self.options.output_type)
         }
         #[cfg(not(target_os = "macos"))]
-        return Some(data);
+        {
+            let _ = inner;
+            Some(data)
+        }
     }
 }

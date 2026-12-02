@@ -58,12 +58,16 @@ fn main() {
     // Capture 100 frames
     for i in 0..100 {
         let frame = loop {
-            match recorder.get_next_frame().expect("Error") {
-                Frame::Video(frame) => {
+            match recorder.get_next_frame() {
+                Ok(Frame::Video(frame)) => {
                     break frame;
                 }
-                Frame::Audio(_) => {
+                Ok(Frame::Audio(_)) => {
                     continue;
+                }
+                Err(e) => {
+                    eprintln!("Capture stopped: {e}");
+                    return;
                 }
             }
         };

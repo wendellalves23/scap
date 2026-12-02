@@ -81,6 +81,8 @@ pub(crate) enum CreateCapturerError {
     WindowNotFound(String),
     #[error("Display with title '{0}' not found")]
     DisplayNotFound(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 pub(crate) fn create_capturer(
@@ -196,12 +198,12 @@ pub(crate) fn create_capturer(
     if options.captures_audio {
         stream
             .add_stream_output(capturer.as_ref(), sc::OutputType::Audio, Some(&queue))
-            .unwrap();
+            .map_err(|e| CreateCapturerError::Other(e.to_string()))?;
     }
 
     stream
         .add_stream_output(capturer.as_ref(), sc::OutputType::Screen, Some(&queue))
-        .unwrap();
+        .map_err(|e| CreateCapturerError::Other(e.to_string()))?;
 
     Ok((capturer, error_handler, stream))
 }
@@ -308,40 +310,36 @@ pub fn process_sample_buffer(
                 iter.next()
             })?;
 
-            match attaches
+            let status = attaches
                 .get(sc::FrameInfo::status().as_cf())?
                 .as_number()
-                .to_i32()
-                .unwrap()
-            {
-                0 => unsafe {
-                    return Some(Frame::Video(match output_type {
-                        FrameType::YUVFrame => {
-                            let yuvframe =
+                .to_i32()?;
+
+            match status {
+                0 => {
+                    let video_frame = unsafe {
+                        match output_type {
+                            FrameType::YUVFrame => {
                                 pixelformat::create_yuv_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::YUVFrame(yuvframe)
-                        }
-                        FrameType::RGB => {
-                            let rgbframe =
+                                    .map(VideoFrame::YUVFrame)
+                            }
+                            FrameType::RGB => {
                                 pixelformat::create_rgb_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::RGB(rgbframe)
-                        }
-                        FrameType::BGR0 => {
-                            let bgrframe =
+                                    .map(VideoFrame::RGB)
+                            }
+                            FrameType::BGR0 => {
                                 pixelformat::create_bgr_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::BGR0(bgrframe)
-                        }
-                        FrameType::BGRAFrame => {
-                            let bgraframe =
+                                    .map(VideoFrame::BGR0)
+                            }
+                            FrameType::BGRAFrame => {
                                 pixelformat::create_bgra_frame(sample.as_mut(), frame_system_time)
-                                    .unwrap();
-                            VideoFrame::BGRA(bgraframe)
+                                    .map(VideoFrame::BGRA)
+                            }
                         }
-                    }));
-                },
+                    };
+
+                    return video_frame.map(Frame::Video);
+                }
                 1 => {
                     // Quick hack - just send an empty frame, and the caller can figure out how to handle it
                     if let FrameType::BGRAFrame = output_type {

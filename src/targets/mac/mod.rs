@@ -37,7 +37,9 @@ fn get_display_name(display_id: cg::DirectDisplayId) -> String {
 pub fn get_all_targets() -> Vec<Target> {
     let mut targets: Vec<Target> = Vec::new();
 
-    let content = block_on(sc::ShareableContent::current()).unwrap();
+    let Ok(content) = block_on(sc::ShareableContent::current()) else {
+        return targets;
+    };
 
     // Add displays to targets
     for display in content.displays().iter() {
@@ -93,10 +95,10 @@ pub fn get_scale_factor(target: &Target) -> f64 {
             let scale_factor: f64 = msg_send![ns_window, backingScaleFactor];
             scale_factor
         },
-        Target::Display(display) => {
-            let mode = display.raw_handle.display_mode().unwrap();
-            (mode.pixel_width() / mode.width()) as f64
-        }
+        Target::Display(display) => match display.raw_handle.display_mode() {
+            Some(mode) if mode.width() != 0 => (mode.pixel_width() / mode.width()) as f64,
+            _ => 1.0,
+        },
     }
 }
 
@@ -109,9 +111,9 @@ pub fn get_target_dimensions(target: &Target) -> (u64, u64) {
             let frame: NSRect = msg_send![ns_window, frame];
             (frame.size.width as u64, frame.size.height as u64)
         },
-        Target::Display(display) => {
-            let mode = display.raw_handle.display_mode().unwrap();
-            (mode.width(), mode.height())
-        }
+        Target::Display(display) => match display.raw_handle.display_mode() {
+            Some(mode) => (mode.width(), mode.height()),
+            None => (0, 0),
+        },
     }
 }
