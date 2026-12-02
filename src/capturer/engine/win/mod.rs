@@ -64,7 +64,9 @@ impl GraphicsCaptureApiHandler for Capturer {
         let display_time = match self.frame_time {
             Some((base, wall_time)) => {
                 let elapsed = timestamp.saturating_sub(base).max(0) as u64;
-                wall_time + Duration::from_nanos(elapsed * 100)
+                wall_time
+                    .checked_add(Duration::from_nanos(elapsed.saturating_mul(100)))
+                    .unwrap_or(wall_time)
             }
             None => {
                 let wall_time = SystemTime::now();

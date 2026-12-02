@@ -31,7 +31,7 @@ pub unsafe fn create_yuv_frame(
     let luminance_bytes = unsafe {
         std::slice::from_raw_parts(
             image_buffer.plane_base_address(0),
-            luminance_stride * image_buffer.plane_height(0),
+            luminance_stride.saturating_mul(image_buffer.plane_height(0)),
         )
     }
     .to_vec();
@@ -40,7 +40,7 @@ pub unsafe fn create_yuv_frame(
     let chrominance_bytes = unsafe {
         std::slice::from_raw_parts(
             image_buffer.plane_base_address(0),
-            luminance_stride * image_buffer.plane_height(0),
+            luminance_stride.saturating_mul(image_buffer.plane_height(0)),
         )
     }
     .to_vec();
@@ -87,7 +87,7 @@ pub unsafe fn create_bgr_frame(
     let bytes = unsafe {
         std::slice::from_raw_parts(
             image_buffer.plane_base_address(0),
-            stride * image_buffer.plane_height(0),
+            stride.saturating_mul(image_buffer.plane_height(0)),
         )
     }
     .to_vec();
@@ -129,7 +129,7 @@ pub unsafe fn create_bgra_frame(
     let bytes = unsafe {
         std::slice::from_raw_parts(
             image_buffer.plane_base_address(0),
-            stride * image_buffer.plane_height(0),
+            stride.saturating_mul(image_buffer.plane_height(0)),
         )
     };
 
@@ -178,7 +178,7 @@ pub unsafe fn create_rgb_frame(
     let bytes = unsafe {
         std::slice::from_raw_parts(
             image_buffer.plane_base_address(0),
-            stride * image_buffer.plane_height(0),
+            stride.saturating_mul(image_buffer.plane_height(0)),
         )
     }
     .to_vec();

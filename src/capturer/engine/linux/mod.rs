@@ -57,7 +57,9 @@ impl ListenerUserData {
             .pts_anchor
             .get_or_insert_with(|| (pts, SystemTime::now()));
         let elapsed = pts.saturating_sub(base_pts).max(0);
-        base_time + Duration::from_nanos(elapsed as u64)
+        base_time
+            .checked_add(Duration::from_nanos(elapsed as u64))
+            .unwrap_or(base_time)
     }
 }
 
